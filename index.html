@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Encrypt UI</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div>
+        <h1>Secure Pair Encryptor</h1>
+        <p>Enter type/value pairs, add more fields, then encrypt to see the result on the right.</p>
+      </div>
+    </header>
+
+    <main class="content-grid">
+      <section class="panel panel-left">
+        <div class="panel-inner">
+          <div class="section-header">
+            <h2>Input Fields</h2>
+            <button id="addRowBtn" class="ghost-btn">+ Add Field</button>
+          </div>
+
+          <div id="fieldList" class="field-list"></div>
+
+          
+
+          <button id="encryptBtn" class="encrypt-btn">Encrypt</button>
+        </div>
+      </section>
+
+      <section class="panel panel-right">
+        <div class="panel-inner">
+          <div class="output-header">
+            <h2>Process Detail</h2>
+            <div>
+              <div id="hiddenFolderBadge" class="status-badge">Hidden folder: not created</div>
+            </div>
+            <div class="action-buttons">
+              <button id="showLocationBtn" class="ghost-btn">Open Location</button>
+              <button id="clearBtn" class="ghost-btn danger-btn">Clear Files &amp; Logs</button>
+            </div>
+          </div>
+          <div class="output-card">
+            <pre id="outputArea" class="output-area">Your encrypted code will appear here after processing.</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="script.js"></script>
+</body>
+</html>
