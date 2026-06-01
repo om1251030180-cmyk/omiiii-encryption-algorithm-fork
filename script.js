@@ -8,6 +8,11 @@ const clearBtn = document.getElementById('clearBtn');
 
 let hiddenFolderCreated = false;
 const hiddenFolderName = '.secure-sync';
+const PERMUTATION_SIZE = 210;
+const DEFAULT_PERMUTATION_SEED = 'OMIIII_SUPER_INTELLIGENT_ENCRYPTION_SYSTEM_2026_V1';
+const ZSTD_MODULE_URL = 'https://esm.sh/@bokuweb/zstd-wasm@0.0.27';
+const ZSTD_WASM_URL = 'https://esm.sh/@bokuweb/zstd-wasm@0.0.27/es2022/zstd.wasm';
+let zstdModulePromise = null;
 
 function loadVirtualFS() {
   try {
@@ -434,93 +439,320 @@ function getFieldData() {
     .filter((pair) => pair.type && pair.value); // Both Type AND Value must be filled
 }
 
-function buildBitMatrix(bitStrings, bitsPerCode = 209) {
-  // bitStrings: array of bit strings for codes of the same pair ID
-  // bitsPerCode: 209 or 210 bits per code
-  // Returns: matrix[row][column] where rows = bits, columns = codes
-  
-  if (bitStrings.length === 0) return [];
-  
-  // Normalize all bit strings to same length (pad or truncate to bitsPerCode)
-  const normalizedBits = bitStrings.map(bits => {
-    if (bits.length < bitsPerCode) {
-      return bits + '0'.repeat(bitsPerCode - bits.length);
-    } else if (bits.length > bitsPerCode) {
-      return bits.substring(0, bitsPerCode);
-    }
-    return bits;
-  });
-  
-  // Build matrix: rows = bitsPerCode, columns = number of codes
-  // Each row is a bit position, each column is one code's bits at that position
-  const matrix = [];
-  for (let row = 0; row < bitsPerCode; row++) {
-    const matrixRow = [];
-    for (let col = 0; col < normalizedBits.length; col++) {
-      matrixRow.push(normalizedBits[col][row]);
-    }
-    matrix.push(matrixRow);
+function buildMetadataCode(pairId, insertPosition, metadataDetails) {
+  // PPP II X ZZ OO DELTAS = pair id, generated insert index, marker, counts, and delta positions.
+  const pppId = (encodePairIdToNumber(pairId) || '000').padStart(3, '0');
+  const ii = insertPosition.toString().padStart(2, '0');
+  const x = '9';
+  const zz = metadataDetails.zeroCount || '00';
+  const oo = metadataDetails.oneCount || '00';
+  const zeroDeltas = (metadataDetails.zeroDeltas || []).join('');
+  const oneDeltas = (metadataDetails.oneDeltas || []).join('');
+  return `${pppId}${ii}${x}${zz}${oo}${zeroDeltas}${oneDeltas}`;
+}
+
+async function createSha256Seed(seedString) {
+  if (!window.crypto || !window.crypto.subtle) {
+    throw new Error('SHA-256 is not available in this browser context.');
   }
-  
-  return matrix;
-  
+
+  const encodedSeed = new TextEncoder().encode(seedString);
+  const hashBuffer = await window.crypto.subtle.digest('SHA-256', encodedSeed);
+  const hashBytes = Array.from(new Uint8Array(hashBuffer));
+  const hashHex = hashBytes.map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  const numericSeed = (
+    (hashBytes[0] * 0x1000000) +
+    (hashBytes[1] << 16) +
+    (hashBytes[2] << 8) +
+    hashBytes[3]
+  ) >>> 0;
+
+  return { hashHex, hashBytes, numericSeed };
+}
+
+function createSeededRandom(numericSeed) {
+  let state = numericSeed >>> 0;
+
+  return function seededRandom() {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function generatePermutation(size, numericSeed) {
+  const permutation = Array.from({ length: size }, (_, index) => index);
+  const random = createSeededRandom(numericSeed);
+
+  // Fisher-Yates shuffle. Same numeric seed gives the exact same P every time.
+  for (let index = size - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(random() * (index + 1));
+    [permutation[index], permutation[swapIndex]] = [permutation[swapIndex], permutation[index]];
+  }
+
+  validatePermutation(permutation, size);
+  return permutation;
+}
+
+function buildInversePermutation(permutation) {
+  const inverse = new Array(permutation.length);
+  permutation.forEach((sourcePosition, permutedPosition) => {
+    inverse[sourcePosition] = permutedPosition;
+  });
+  validatePermutation(inverse, permutation.length);
+  return inverse;
+}
+
+function validatePermutation(permutation, size = PERMUTATION_SIZE) {
+  if (!Array.isArray(permutation) || permutation.length !== size) {
+    throw new Error(`Permutation must contain exactly ${size} positions.`);
+  }
+
+  const seen = new Set(permutation);
+  if (seen.size !== size) {
+    throw new Error('Permutation contains duplicate positions.');
+  }
+
+  for (let index = 0; index < size; index += 1) {
+    if (!seen.has(index)) {
+      throw new Error(`Permutation is missing position ${index}.`);
+    }
+  }
+}
+
+async function createPermutationSystem(seedString, size = PERMUTATION_SIZE) {
+  const seed = await createSha256Seed(seedString);
+  const permutation = generatePermutation(size, seed.numericSeed);
+  const inversePermutation = buildInversePermutation(permutation);
+
+  return {
+    seedString,
+    seedHash: seed.hashHex,
+    numericSeed: seed.numericSeed,
+    permutation,
+    inversePermutation,
+  };
+}
+
+function validateRowWidth(row, size = PERMUTATION_SIZE) {
+  if (!Array.isArray(row) || row.length !== size) {
+    throw new Error(`Every matrix row must contain exactly ${size} positions.`);
+  }
+}
+
+function permuteRow(row, permutation) {
+  validateRowWidth(row, permutation.length);
+  return permutation.map((sourcePosition) => row[sourcePosition]);
+}
+
+function inversePermuteRow(permutedRow, inversePermutation) {
+  validateRowWidth(permutedRow, inversePermutation.length);
+  return inversePermutation.map((permutedPosition) => permutedRow[permutedPosition]);
+}
+
+function permuteMatrix(matrix, permutation) {
+  return matrix.map((row) => permuteRow(row, permutation));
+}
+
+function inversePermuteMatrix(permutedMatrix, inversePermutation) {
+  return permutedMatrix.map((row) => inversePermuteRow(row, inversePermutation));
+}
+
+function rowsAreEqual(left, right) {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function matricesAreEqual(left, right) {
+  return left.length === right.length && left.every((row, index) => rowsAreEqual(row, right[index]));
+}
+
+function validatePermutationRecovery(matrix, permutation, inversePermutation) {
+  return matrix.every((row) => {
+    const recovered = inversePermuteRow(permuteRow(row, permutation), inversePermutation);
+    return rowsAreEqual(row, recovered);
+  });
+}
+
+function buildCodeMatrix(codeStrings, size = PERMUTATION_SIZE) {
+  if (codeStrings.length === 0) return [];
+
+  return codeStrings.map((code) => {
+    if (code.length !== size) {
+      throw new Error(`Encoded code must be exactly ${size} positions, but found ${code.length}.`);
+    }
+    return code.split('');
+  });
+}
+
+function flattenMatrixRowWise(matrix) {
+  return matrix.map((row) => row.join('')).join('');
+}
+
+function rebuildMatrixFromRowWiseStream(stream, rowCount, columnCount = PERMUTATION_SIZE) {
+  const expectedLength = rowCount * columnCount;
+  if (stream.length !== expectedLength) {
+    throw new Error(`Recovered stream length must be ${expectedLength}, but found ${stream.length}.`);
+  }
+
+  const matrix = [];
+  for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
+    const start = rowIndex * columnCount;
+    matrix.push(stream.slice(start, start + columnCount).split(''));
+  }
   return matrix;
 }
 
-function formatMatrixDisplay(matrix, pairId, bitsPerCode, entries = []) {
-  // Format matrix for display in bracket array format
-  // rows = bitsPerCode (209/210 bit positions)
-  // columns = number of codes with headers: PPP II X ZZ OO DELTAS
-  
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    const chunk = bytes.subarray(index, index + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+async function getZstdModule() {
+  if (!zstdModulePromise) {
+    zstdModulePromise = import(ZSTD_MODULE_URL).then(async (zstd) => {
+      await zstd.init(ZSTD_WASM_URL);
+      return zstd;
+    });
+  }
+  return zstdModulePromise;
+}
+
+async function compressPermutedMatrixRowWise(permutedMatrix, matrixName) {
+  const rowCount = permutedMatrix.length;
+  const columnCount = permutedMatrix[0] ? permutedMatrix[0].length : 0;
+  if (columnCount !== PERMUTATION_SIZE) {
+    throw new Error(`${matrixName} must have exactly ${PERMUTATION_SIZE} columns before compression.`);
+  }
+
+  const rowWiseStream = flattenMatrixRowWise(permutedMatrix);
+  const inputBytes = new TextEncoder().encode(rowWiseStream);
+  const zstd = await getZstdModule();
+  const compressedBytes = zstd.compress(inputBytes, 10);
+  const decompressedBytes = zstd.decompress(compressedBytes);
+  const recoveredStream = new TextDecoder().decode(decompressedBytes);
+  const recoveredMatrix = rebuildMatrixFromRowWiseStream(recoveredStream, rowCount, columnCount);
+
+  return {
+    matrixName,
+    rowCount,
+    columnCount,
+    rowWiseStream,
+    rowWiseLength: rowWiseStream.length,
+    originalBytes: inputBytes.length,
+    compressedBytes,
+    compressedBase64: bytesToBase64(compressedBytes),
+    recoveredStream,
+    recoveredMatrix,
+    recoveryOk: recoveredStream === rowWiseStream && matricesAreEqual(permutedMatrix, recoveredMatrix),
+  };
+}
+
+function formatMatrixRowPreview(row, edgeSize = 24) {
+  if (row.length <= edgeSize * 2) {
+    return row.join(', ');
+  }
+
+  const start = row.slice(0, edgeSize).join(', ');
+  const end = row.slice(-edgeSize).join(', ');
+  return `${start}, ..., ${end}`;
+}
+
+function formatVectorDisplay(vector) {
+  return `[${vector.join(', ')}]`;
+}
+
+function formatStreamPreview(stream, edgeSize = 80) {
+  if (stream.length <= edgeSize * 2) {
+    return stream;
+  }
+  return `${stream.slice(0, edgeSize)}...${stream.slice(-edgeSize)}`;
+}
+
+function formatStep7CompressionDisplay(result) {
+  return [
+    `STEP 7 - ZSTD ROW-WISE COMPRESSION FOR ${result.matrixName}`,
+    `Row-wise stream rule: write row 1, then row 2, then row 3, with no separator.`,
+    `Matrix shape metadata kept for recovery: rows=${result.rowCount}, columns=${result.columnCount}`,
+    `Row-wise stream length: ${result.rowWiseLength} characters`,
+    `Original UTF-8 bytes: ${result.originalBytes}`,
+    `ZSTD compressed bytes: ${result.compressedBytes.length}`,
+    `Compressed Base64 preview: ${formatStreamPreview(result.compressedBase64, 80)}`,
+    `Recovered stream preview: ${formatStreamPreview(result.recoveredStream, 80)}`,
+    `ZSTD decompress + rebuild matrix exact recovery: ${result.recoveryOk}`,
+  ].join('\n');
+}
+
+function formatPermutationSystemDisplay(system) {
+  const sampleRow = Array.from({ length: PERMUTATION_SIZE }, (_, index) => index);
+  const permutedSample = permuteRow(sampleRow, system.permutation);
+  const recoveredSample = inversePermuteRow(permutedSample, system.inversePermutation);
+  const sampleRecoveryOk = rowsAreEqual(sampleRow, recoveredSample);
+
+  return [
+    '=== DETERMINISTIC PERMUTATION SYSTEM ===',
+    `Seed string: ${system.seedString}`,
+    `SHA-256 seed hash: ${system.seedHash}`,
+    `Numeric seed: ${system.numericSeed}`,
+    `Permutation size: ${PERMUTATION_SIZE}`,
+    '',
+    'Permutation vector P:',
+    formatVectorDisplay(system.permutation),
+    '',
+    'Inverse permutation vector P_inverse:',
+    formatVectorDisplay(system.inversePermutation),
+    '',
+    'Permutation function:',
+    '  permuted_row[i] = original_row[P[i]]',
+    '',
+    'Inverse recovery function:',
+    '  original_row[i] = permuted_row[P_inverse[i]]',
+    '',
+    '210-element sample row demonstration:',
+    `  sample row       : [${formatMatrixRowPreview(sampleRow, 18)}]`,
+    `  permuted sample  : [${formatMatrixRowPreview(permutedSample, 18)}]`,
+    `  recovered sample : [${formatMatrixRowPreview(recoveredSample, 18)}]`,
+    `  inverse_permute(permute(row)) == row: ${sampleRecoveryOk}`,
+  ].join('\n');
+}
+
+function formatMatrixDisplay(matrix, pairId, entries = [], title = 'Matrix') {
   const lines = [];
+  const columnCount = matrix[0] ? matrix[0].length : 0;
+
   lines.push(`Pair ID: ${pairId}`);
-  lines.push(`Matrix Format: [${bitsPerCode} rows × ${matrix[0] ? matrix[0].length : 0} columns]`);
+  lines.push(`${title} Format: [${matrix.length} codes × ${columnCount} code positions]`);
+  lines.push(`Display: showing first and last columns only; middle columns are shortened with ...`);
   lines.push('');
-  
-  const numCodes = matrix[0] ? matrix[0].length : 0;
-  
-  // Build column headers
-  const columnHeaders = entries.map((entry, idx) => buildColumnHeader(pairId, idx + 1, entry));
-  
-  lines.push('Column Headers:');
-  columnHeaders.forEach((h, idx) => {
-    lines.push(`  [${idx}]: ${h}`);
-  });
-  
+  lines.push('Codes placed one below the other:');
+
+  if (entries.length > 0) {
+    entries.forEach((entry, idx) => {
+      lines.push(`  Row ${idx + 1}: ${entry.metadataCode}.omiiii | Char: '${entry.char}' | Field: ${entry.fieldLabel}`);
+    });
+  } else {
+    matrix.forEach((row, idx) => {
+      lines.push(`  Row ${idx + 1}: [${formatMatrixRowPreview(row)}]`);
+    });
+  }
+
   lines.push('');
   lines.push('Matrix in Bracket Format:');
   lines.push('[');
-  
-  // Display bit matrix in bracket format
-  for (let bitPos = 0; bitPos < matrix.length; bitPos++) {
-    const row = matrix[bitPos];
-    const rowStr = '  [' + row.map(bit => bit || '0').join(', ') + ']' + (bitPos < matrix.length - 1 ? ',' : '');
-    lines.push(rowStr);
-  }
-  
-  lines.push(']');
-  
-  return lines.join('\n');
-}
 
-function buildColumnHeader(pairId, index, entry) {
-  // Build column header: PPP II X ZZ OO DELTAS
-  // PPP = 3-digit pair ID (000 for aa, 001 for ab, ..., 675 for zz)
-  // pairId is already the encoded number as a string like "000", "001", etc.
-  const pppId = (pairId || '000').padStart(3, '0');
-  const ii = index.toString().padStart(2, '0');
-  const x = '9'; // constant
-  
-  if (!entry || !entry.metadataDetails) {
-    return `${pppId}${ii}${x}`.padEnd(20, ' ');
-  }
-  
-  const zz = entry.metadataDetails.zeroCount || '00';
-  const oo = entry.metadataDetails.oneCount || '00';
-  const zeroDeltas = (entry.metadataDetails.zeroDeltas || []).join('').substring(0, 6).padEnd(6, ' ');
-  const oneDeltas = (entry.metadataDetails.oneDeltas || []).join('').substring(0, 6).padEnd(6, ' ');
-  
-  return `${pppId}${ii}${x}${zz}${oo}${zeroDeltas}${oneDeltas}`.padEnd(25, ' ');
+  matrix.forEach((row, rowIndex) => {
+    const rowStr = `  [${formatMatrixRowPreview(row)}]${rowIndex < matrix.length - 1 ? ',' : ''}`;
+    lines.push(rowStr);
+  });
+
+  lines.push(']');
+  return lines.join('\n');
 }
 
 function encryptData(data) {
@@ -573,7 +805,7 @@ function openHiddenFolderLocation() {
 addRowBtn.addEventListener('click', () => addFieldRow());
 
 if (encryptBtn) {
-  encryptBtn.addEventListener('click', () => {
+  encryptBtn.addEventListener('click', async () => {
     const rows = Array.from(fieldList.querySelectorAll('.field-row'));
     if (rows.length === 0) {
       outputArea.textContent = 'Please add at least one pair before encrypting.';
@@ -599,6 +831,15 @@ if (encryptBtn) {
       return;
     }
 
+    const seedString = DEFAULT_PERMUTATION_SEED;
+    let permutationSystem;
+    try {
+      permutationSystem = await createPermutationSystem(seedString);
+    } catch (error) {
+      outputArea.textContent = `ERROR: Unable to create deterministic permutation system.\n${error.message}`;
+      return;
+    }
+
     const encryptedEntries = [];
     data.forEach((pair, pairIndex) => {
       const pairId = getPairId(pairIndex);
@@ -614,6 +855,7 @@ if (encryptBtn) {
         const fullBits = fillerBits.slice(0, insertPosition) + charBinary + fillerBits.slice(insertPosition);
         const metadataDetails = buildPositionsMetadata(fullBits);
         const createdFile = createFileInPair(pairId, fieldLabel, insertPosition, fullBits, metadataDetails.metadata, metadataDetails);
+        const metadataCode = buildMetadataCode(pairId, insertPosition, metadataDetails);
 
         encryptedEntries.push({
           fileName: createdFile.filename,
@@ -622,8 +864,10 @@ if (encryptBtn) {
           char,
           sequenceIndex: sequenceIndex + 1,
           binary: charBinary,
+          fullBits,
           insertPosition,
           metadataDetails,
+          metadataCode,
           originalType: pair.type,
           originalValue: pair.value,
         });
@@ -643,14 +887,24 @@ if (encryptBtn) {
       groupedByPair[entry.pairId].push(entry);
     });
 
-    const summaryLines = ['=== ENCRYPTED PAYLOAD METADATA & MATRICES ===\n'];
+    const summaryLines = [
+      formatPermutationSystemDisplay(permutationSystem),
+      '',
+      '=== ENCRYPTED PAYLOAD METADATA & MATRICES ===\n',
+    ];
     
-    Object.keys(groupedByPair).sort().forEach((pairId) => {
+    const sortedPairIds = Object.keys(groupedByPair).sort();
+    for (let matrixIndex = 0; matrixIndex < sortedPairIds.length; matrixIndex += 1) {
+      const pairId = sortedPairIds[matrixIndex];
       const pairEntries = groupedByPair[pairId];
       const encodedPairId = encodePairIdToNumber(pairId);
+      const matrixName = `M${matrixIndex + 1}`;
+      const permutedMatrixName = `P(${matrixName})`;
+      const recoveredMatrixName = `Recovered ${matrixName}`;
+      const compressedMatrixName = `ZSTD(${permutedMatrixName})`;
       
       summaryLines.push(`\n${'='.repeat(80)}`);
-      summaryLines.push(`PAIR ID: ${encodedPairId} (${pairId.toUpperCase()})`);
+      summaryLines.push(`${matrixName} - PAIR ID: ${encodedPairId} (${pairId.toUpperCase()})`);
       summaryLines.push(`${'='.repeat(80)}\n`);
       
       summaryLines.push('GENERATED FILE METADATA:');
@@ -659,37 +913,52 @@ if (encryptBtn) {
       
       // Display generated filenames/metadata for this pair
       pairEntries.forEach((entry, idx) => {
-        const encodedPairId = encodePairIdToNumber(pairId);  // Convert aa->000, ab->001, etc
-        const pppId = (encodedPairId || '000').padStart(3, '0');
-        const ii = (entry.sequenceIndex).toString().padStart(2, '0');  // Index of field character (1st char = 01, 2nd = 02, etc.)
-        const x = '9';
+        const ii = entry.insertPosition.toString().padStart(2, '0');
         const zz = entry.metadataDetails.zeroCount || '00';
         const oo = entry.metadataDetails.oneCount || '00';
-        const zeroDeltas = (entry.metadataDetails.zeroDeltas || []).join('');
-        const oneDeltas = (entry.metadataDetails.oneDeltas || []).join('');
-        const metadata = `${pppId}${ii}${x}${zz}${oo}${zeroDeltas}${oneDeltas}`;
         
-        summaryLines.push(`[${idx + 1}] ${metadata}.omiiii`);
+        summaryLines.push(`[${idx + 1}] ${entry.metadataCode}.omiiii`);
         summaryLines.push(`    Char: '${entry.char}' | Field: ${entry.fieldLabel} | Binary: ${entry.binary}`);
-        summaryLines.push(`    Sequence Index: ${ii}, Zero Count: ${zz}, One Count: ${oo}`);
+        summaryLines.push(`    Generated Index: ${ii}, Sequence Index: ${entry.sequenceIndex.toString().padStart(2, '0')}, Zero Count: ${zz}, One Count: ${oo}`);
         summaryLines.push(`    Zero Deltas: [${entry.metadataDetails.zeroDeltas.join(', ')}]`);
         summaryLines.push(`    One Deltas: [${entry.metadataDetails.oneDeltas.join(', ')}]`);
         summaryLines.push('');
       });
       
-      // Extract fullBits and entries from each entry
-      const bitStrings = pairEntries.map(entry => entry.fullBits || '');
-      
-      // Create matrix with 209 bits per code
-      const bitsPerCode = 209;
-      const matrix = buildBitMatrix(bitStrings, bitsPerCode);
+      const codeStrings = pairEntries.map((entry) => entry.metadataCode);
+      let matrix;
+      let permutedMatrix;
+      let recoveredMatrix;
+      let recoveryOk;
+      let compressedResult;
+
+      try {
+        matrix = buildCodeMatrix(codeStrings);
+        permutedMatrix = permuteMatrix(matrix, permutationSystem.permutation);
+        recoveredMatrix = inversePermuteMatrix(permutedMatrix, permutationSystem.inversePermutation);
+        recoveryOk = validatePermutationRecovery(matrix, permutationSystem.permutation, permutationSystem.inversePermutation);
+        compressedResult = await compressPermutedMatrixRowWise(permutedMatrix, compressedMatrixName);
+      } catch (error) {
+        summaryLines.push(`ERROR while building/permuting matrix for Pair ${encodedPairId} (${pairId.toUpperCase()}): ${error.message}`);
+        continue;
+      }
       
       summaryLines.push('\n' + '='.repeat(80));
-      summaryLines.push(`MATRIX FOR PAIR ID: ${encodedPairId} (${pairId.toUpperCase()}) [${bitsPerCode} bits × ${pairEntries.length} codes]`);
+      summaryLines.push(`${matrixName} FOR PAIR ID: ${encodedPairId} (${pairId.toUpperCase()}) [${pairEntries.length} codes × ${matrix[0] ? matrix[0].length : 0} positions]`);
       summaryLines.push('='.repeat(80) + '\n');
-      summaryLines.push(formatMatrixDisplay(matrix, encodedPairId, bitsPerCode, pairEntries));
+      summaryLines.push(formatMatrixDisplay(matrix, `${matrixName} / ${encodedPairId}`, pairEntries, `${matrixName} Original Matrix`));
       summaryLines.push('');
-    });
+      summaryLines.push(`${permutedMatrixName} = permute(${matrixName})`);
+      summaryLines.push(`Recovery validation: inverse_permute(permute(row)) == row for every row in ${matrixName}: ${recoveryOk}`);
+      summaryLines.push('');
+      summaryLines.push(formatMatrixDisplay(permutedMatrix, `${permutedMatrixName} / ${encodedPairId}`, [], `${permutedMatrixName} Permuted Matrix`));
+      summaryLines.push('');
+      summaryLines.push(`${recoveredMatrixName} = inverse_permute(${permutedMatrixName})`);
+      summaryLines.push(formatMatrixDisplay(recoveredMatrix, `${recoveredMatrixName} / ${encodedPairId}`, [], `${recoveredMatrixName}`));
+      summaryLines.push('');
+      summaryLines.push(formatStep7CompressionDisplay(compressedResult));
+      summaryLines.push('');
+    }
     
     summaryLines.push('\n' + '='.repeat(80));
     summaryLines.push('Current hidden file list:');
