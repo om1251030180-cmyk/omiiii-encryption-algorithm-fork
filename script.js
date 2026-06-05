@@ -675,6 +675,17 @@ function formatStreamPreview(stream, edgeSize = 80) {
   return `${stream.slice(0, edgeSize)}...${stream.slice(-edgeSize)}`;
 }
 
+function formatBytePreview(bytes, edgeSize = 32) {
+  const values = Array.from(bytes);
+  if (values.length <= edgeSize * 2) {
+    return values.join(', ');
+  }
+
+  const start = values.slice(0, edgeSize).join(', ');
+  const end = values.slice(-edgeSize).join(', ');
+  return `${start}, ..., ${end}`;
+}
+
 function formatStep7CompressionDisplay(result) {
   return [
     `STEP 7 - ZSTD ROW-WISE COMPRESSION FOR ${result.matrixName}`,
@@ -683,7 +694,9 @@ function formatStep7CompressionDisplay(result) {
     `Row-wise stream length: ${result.rowWiseLength} characters`,
     `Original UTF-8 bytes: ${result.originalBytes}`,
     `ZSTD compressed bytes: ${result.compressedBytes.length}`,
-    `Compressed Base64 preview: ${formatStreamPreview(result.compressedBase64, 80)}`,
+    `Full ZSTD compressed byte output: [${Array.from(result.compressedBytes).join(', ')}]`,
+    `Final Base64 code length: ${result.compressedBase64.length} characters`,
+    `Full Base64 code: ${result.compressedBase64}`,
     `Recovered stream preview: ${formatStreamPreview(result.recoveredStream, 80)}`,
     `ZSTD decompress + rebuild matrix exact recovery: ${result.recoveryOk}`,
   ].join('\n');
